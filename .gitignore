@@ -1,0 +1,13 @@
+# local state — never commit or bundle
+__pycache__/
+*.pyc
+tests/tmp/
+tests/tmp-smoke/
+dist/
+build/
+
+# credentials and generated material live in ~/.zoho-bridge, not here
+config.ini
+*.db
+*.pem
+*.cnf
