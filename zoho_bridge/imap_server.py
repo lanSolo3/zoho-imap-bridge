@@ -112,6 +112,17 @@ def fetch_label(item_upper):
     return re.sub(r"<(\d+)(?:\.\d*)?>$", r"<\1>", label)
 
 
+class SearchError(Exception):
+    """An unparseable or unsupported SEARCH key.
+
+    RFC 3501 6.4.4 allows the server to answer BAD for a search string it
+    cannot parse. Fabricating an answer is worse than refusing: the unknown-key
+    fallback in parse_search used to search the key's own NAME as a substring
+    of the subject, so `UID SEARCH UID 323` became "subject contains uid AND
+    323" and confidently returned the wrong messages.
+    """
+
+
 def parse_seq(spec, count):
     out = set()
     for part in (spec or "").split(","):
@@ -1249,7 +1260,11 @@ class Handler(socketserver.BaseRequestHandler):
             return
         count = s.srv.store.message_count(s.mbox)
         msgs = s.srv.store.messages(s.mbox)
-        crit, i = self.parse_search(rest)
+        try:
+            crit, i = self.parse_search(rest)
+        except SearchError as e:
+            s.write("%s BAD %s\r\n" % (tag, e))
+            return
         hits = []
         for idx, row in enumerate(msgs):
             if crit(row, idx + 1):
@@ -1345,9 +1360,11 @@ class Handler(socketserver.BaseRequestHandler):
             if t == "CHARSET":
                 take()
                 return lambda row, n: True
-            # Unknown key: search it as text rather than matching everything or
-            # silently returning nothing.
-            return col_pred(t.lower(), 5)
+            # Unknown key. Searching the key's own name as text produced
+            # confident nonsense (UID SEARCH UID 323 -> "subject contains
+            # 'uid' AND '323'"), and matching everything would show mail the
+            # client never asked for. Refuse instead, as RFC 3501 6.4.4 allows.
+            raise SearchError("unsupported search key %r" % t)
 
         preds = []
         while i < len(toks):

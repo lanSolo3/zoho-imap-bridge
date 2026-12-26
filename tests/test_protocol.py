@@ -826,6 +826,40 @@ def main():
           tgt not in [int(x) for x in (d[0].split() if d and d[0] else [])], d)
     M2.logout()
 
+    # ---------------- unsupported SEARCH keys must not fake a result -------
+    # The old fallback searched the key's OWN NAME as a substring of the
+    # subject, so `UID SEARCH UID 323` became "subject contains uid AND 323"
+    # and confidently returned the wrong messages (and `UID 1` returned 44).
+    # RFC 3501 6.4.4 allows refusing instead.
+    M3 = imaplib.IMAP4("127.0.0.1", imap_port)
+    M3.starttls(ssl_context=ctx)
+    M3.login("me@example.com", "testpw")
+    M3.select("INBOX")
+    t, d = M3.search(None, "ALL")
+    check("SEARCH ALL still works", t == "OK" and bool(d[0]), (t, d))
+    # single-word criterion: imaplib passes each argument through unquoted, so
+    # a multi-word value would arrive as two tokens and the second would read
+    # as an unknown key. Real clients quote it. Take the word from a subject
+    # that is genuinely in the folder — earlier checks in this file reshape it.
+    rows = store.messages("INBOX")
+    word = next((r[5].split()[0] for r in rows if r[5]), "Test")
+    t, d = M3.search(None, "SUBJECT", word)
+    check("SEARCH SUBJECT still works", t == "OK" and bool(d[0]),
+          (t, d, "word=%r" % word))
+    t, d = M3.search(None, "UNSEEN")
+    check("SEARCH UNSEEN still works", t == "OK", (t, d))
+    refused = []
+    for key in (("BOGUSKEY", "x"), ("UID", "1"), ("LARGER", "1000")):
+        try:
+            M3.search(None, *key)
+            refused.append((key, "no error raised"))
+        except imaplib.IMAP4.error as e:
+            if "BAD" not in str(e):
+                refused.append((key, str(e)[:60]))
+    check("an unsupported SEARCH key answers BAD instead of guessing",
+          not refused, refused)
+    M3.logout()
+
     for srv in (imap, smtp, imaps, smtps):
         srv.shutdown()
     print()
