@@ -275,6 +275,67 @@ Note: "New Outlook for Windows" only speaks Microsoft-Graph/Exchange, not
 IMAP — this bridge is for Outlook for Mac, classic Outlook on Windows,
 Thunderbird, Apple Mail, airmail, etc.
 
+## More than one account
+
+One config file = one account = one mirror and one port pair. Nothing in the
+bridge is global except the TLS certificate, so a second account is a second
+instance rather than a code change:
+
+```bash
+mkdir -p ~/.zoho-bridge-acct2
+
+# 1. Bootstrap the second account into its own config. It needs its own Self
+#    Client and its own one-time code — refresh tokens are per account.
+python3 -m zoho_bridge.auth --config ~/.zoho-bridge-acct2/config.ini \
+        --client-id <the second account's client id>
+
+# 2. In that file give it its own ports and a different local password:
+#      [local]
+#      password   = <a different local password>
+#      imaps_port = 1994
+#      smtps_port = 1466
+#      imap_port  = 1144     (optional, STARTTLS)
+#      smtp_port  = 1588     (optional, STARTTLS)
+
+# 3. Run it alongside the first instance
+python3 -m zoho_bridge.main --config ~/.zoho-bridge-acct2/config.ini
+```
+
+Then add a **second account** in the mail client: server `localhost`, port
+`1994`, "Use SSL to connect", the second account's email address as the
+username, and that config's `[local] password`.
+
+What is per-account and what is shared:
+
+| | per account | shared |
+|---|---|---|
+| mirror database | `<config dir>/bridge.db` | |
+| OAuth refresh token | its own config file | |
+| ports | whatever you set | |
+| TLS certificate | | one localhost cert — trust the CA once |
+| IMAP username | not verified | `LOGIN` checks only the password |
+
+Notes worth knowing:
+
+- **The database lives next to its config file**, so two configs never share a
+  mirror. The consequence is that a second account starts empty and mirrors from
+  scratch, so its first sync of a large folder takes a while.
+- **`imaps_port` and `smtps_port` accept comma-separated lists**, e.g.
+  `imaps_port = 993,1993`. Each is bound in turn and the ones that fail are
+  skipped with a note instead of aborting the start — 993 and 465 need root on
+  macOS, which is why the default config lists both.
+- **The username is not checked.** The port and the password identify the
+  account, so use a distinct `[local] password` per account or the client cannot
+  keep them apart.
+- **If you enable the session recorder** (`record_session = 1`), set a distinct
+  `record_file` per account, or both instances append to the same file.
+- **Under launchd**, copy `com.zohobridge.plist` to `com.zohobridge.acct2.plist`,
+  change the `Label`, and add `--config` with its path to `ProgramArguments`.
+
+Verified with two instances running side by side (1993 and 1994, separate
+databases, each authenticating with its own password); the second was then
+removed, since pointing it at the same Zoho account only duplicates the mirror.
+
 ## Review round (v1.2.0)
 
 Two independent line-by-line reviews ran over the code; every confirmed finding
