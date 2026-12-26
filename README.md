@@ -110,10 +110,27 @@ Secret", and both are permanent.
    Secret** handy — the bootstrap prompts for it so it never lands in your shell
    history):
    ```
-   ZohoMail.accounts.READ, ZohoMail.folders.READ, ZohoMail.folders.CREATE,
-   ZohoMail.messages.READ, ZohoMail.messages.CREATE,
-   ZohoMail.messages.UPDATE, ZohoMail.messages.DELETE
+   # reading and mirroring
+   ZohoMail.accounts.READ, ZohoMail.folders.READ, ZohoMail.messages.READ,
+   # writing mail: move, flag, read/unread, drafts
+   ZohoMail.messages.CREATE, ZohoMail.messages.UPDATE, ZohoMail.messages.DELETE,
+   # writing mailboxes: create, rename, delete
+   ZohoMail.folders.CREATE, ZohoMail.folders.UPDATE, ZohoMail.folders.DELETE
    ```
+   That is exactly what `zoho_bridge.auth` requests by default (`DEFAULT_SCOPES`
+   in `zoho_bridge/auth.py`), so keep the two lists in step.
+
+   **The two folder-write scopes are easy to miss and they are not optional.**
+   Without `ZohoMail.folders.UPDATE` and `ZohoMail.folders.DELETE`, Zoho answers
+   folder rename and delete with `401 INVALID_OAUTHSCOPE` — which looks exactly
+   like a revoked refresh token until you read the errorCode. The bridge now
+   says so explicitly instead.
+
+   **Scopes are granted by the client's configuration in the console, not by the
+   authorize URL.** Adding a scope to `DEFAULT_SCOPES` and re-running the
+   bootstrap grants nothing on its own: edit the client's scope list in the API
+   console, save, then press **Generate Code** for a fresh one-time code and
+   exchange that.
 3. Authorize, either way:
    ```bash
    cd zoho-imap-bridge
