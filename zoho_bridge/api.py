@@ -456,6 +456,13 @@ class ZohoClient:
         (repeated `attach` fields), so inline and normal attachments are not
         mixed. Missing filename/blocked names are skipped, never fatal.
         """
+        items = list(items)
+        if not items:
+            # Nothing to upload is not an error. An attachment-less draft is an
+            # ordinary draft; raising here made EVERY APPEND of a plain message
+            # fail with "attachment upload returned no attachment reference",
+            # so saving a draft from a mail client never worked.
+            return []
         out = []
         for inline in (False, True):
             batch = [(n, b) for (n, b, i) in items if bool(i) == inline]

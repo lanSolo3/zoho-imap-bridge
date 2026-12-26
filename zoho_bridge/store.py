@@ -164,8 +164,25 @@ def flags_from_summary(m):
     return flags
 
 
+# System flags are case-insensitive (RFC 3501 2.4.1). Outlook for Mac sends
+# "\DELETED" and "\SEEN"; matching _FLAGS exactly made those vanish, so a
+# STORE answered OK, EXPUNGE found nothing to remove, and the message simply
+# stayed in the folder — the client was told the delete had worked.
+_FLAG_CANON = {f.lower(): f for f in _FLAGS}
+
+
 def parse_flags(s):
-    return {f for f in (s or "").split() if f in _FLAGS}
+    r"""Split a flag list, canonicalising system-flag case.
+
+    Unknown tokens are kept as sent rather than dropped: PERMANENTFLAGS
+    advertises \*, so a client may set a keyword and expect it to stick.
+    Dropping unknown tokens silently is how an uppercase \DELETED became a
+    no-op that still answered OK.
+    """
+    out = set()
+    for f in (s or "").split():
+        out.add(_FLAG_CANON.get(f.lower(), f))
+    return out
 
 
 class Store:

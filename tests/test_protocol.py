@@ -782,6 +782,50 @@ def main():
           inbox_n() == n_pruned, inbox_n())
     C.logout()
 
+    # ---------------- system flags are case-insensitive ----------------
+    # Outlook for Mac sends  UID STORE <uid> +FLAGS.SILENT (\DELETED)  then a
+    # plain EXPUNGE. Matching _FLAGS with exact case dropped the uppercase flag:
+    # STORE answered OK, EXPUNGE found no \Deleted rows and removed nothing, and
+    # the message stayed in the folder while the client was told the delete had
+    # worked — deleted mail "came back", with a copy left in both folders.
+    from zoho_bridge.store import parse_flags
+    check("parse_flags canonicalises system-flag case",
+          parse_flags("\\DELETED \\SEEN \\FLAGGED") ==
+          {"\\Deleted", "\\Seen", "\\Flagged"}, parse_flags("\\DELETED \\SEEN"))
+    check("parse_flags keeps unknown keywords instead of dropping them",
+          parse_flags("$Label1 \\Answered") == {"$Label1", "\\Answered"},
+          parse_flags("$Label1 \\Answered"))
+
+    from zoho_bridge.imap_server import Handler
+    M2 = imaplib.IMAP4("127.0.0.1", imap_port)
+    M2.starttls(ssl_context=ctx)
+    M2.login("me@example.com", "testpw")
+    M2.select("INBOX")
+
+    def n_msgs():
+        return int(re.search(rb"MESSAGES (\d+)",
+                             M2.status("INBOX", "(MESSAGES)")[1][0]).group(1))
+
+    _, d = M2.uid("SEARCH", None, "ALL")
+    uids = [int(x) for x in (d[0].split() if d and d[0] else [])]
+    tgt, n0 = max(uids), n_msgs()
+    M2.uid("STORE", str(tgt), "+FLAGS.SILENT", "(\\DELETED)")
+    _, d = M2.uid("SEARCH", None, "DELETED")
+    check("uppercase \\DELETED is recorded",
+          bool(d and d[0]) and str(tgt).encode() in d[0], d)
+    _, d = M2.expunge()
+    n1 = n_msgs()
+    # imaplib parses the untagged "* <seq> EXPUNGE" lines and hands back just
+    # the sequence numbers, so a non-empty reply IS the untagged announcement
+    seqs = [x for x in (d or []) if isinstance(x, bytes)]
+    check("EXPUNGE removes it, announces the sequence, and the count drops",
+          n1 == n0 - 1 and len(seqs) == 1,
+          "count %s -> %s, expunge responses %s" % (n0, n1, d))
+    _, d = M2.uid("SEARCH", None, "ALL")
+    check("the message is really gone from the folder",
+          tgt not in [int(x) for x in (d[0].split() if d and d[0] else [])], d)
+    M2.logout()
+
     for srv in (imap, smtp, imaps, smtps):
         srv.shutdown()
     print()
