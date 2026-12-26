@@ -404,6 +404,28 @@ class Store:
                 "SELECT zmid FROM messages WHERE folder=? AND flags LIKE '%\\Deleted%'",
                 (folder,)).fetchall()
 
+    def find_candidates(self, sender, epoch, window_days=400, limit=6):
+        """Mirror rows from this sender near this date, closest first.
+
+        Used to turn an APPEND into a MOVE: the client appends a copy of a
+        message that already exists, and moving the original preserves its
+        identity, headers and attachments — which Zoho's API cannot recreate,
+        since it will not accept a client Message-ID. Matching on sender plus a
+        date window rather than on the subject because the mirrored subject is
+        Zoho's own field and may be HTML-encoded, while the appended message
+        carries the decoded header. The window is wide (a year) because the
+        Message-ID check decides the match; a narrow one silently excluded
+        months-old mail and every refusal looked like "no candidate".
+        """
+        lo = int(epoch) - window_days * 86400
+        hi = int(epoch) + window_days * 86400
+        with self.lock:
+            return self.db.execute(
+                "SELECT zmid, folder, date FROM messages "
+                "WHERE lower([from]) LIKE '%'||?||'%' AND date BETWEEN ? AND ? "
+                "ORDER BY ABS(date - ?) LIMIT ?",
+                (sender, lo, hi, int(epoch), int(limit))).fetchall()
+
     def purge(self, folder, zmids):
         with self.lock:
             self.db.executemany("DELETE FROM messages WHERE folder=? AND zmid=?",

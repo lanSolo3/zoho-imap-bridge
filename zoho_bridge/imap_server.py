@@ -22,7 +22,7 @@ from zoho_bridge.localcert import make_ssl_context
 from zoho_bridge.smtp_server import _attachments, _best_body
 from zoho_bridge.store import internaldate, parse_flags
 from email import message_from_bytes
-from email.utils import parseaddr
+from email.utils import parseaddr, parsedate_to_datetime
 
 SPECIALS = {"INBOX": "", "SENT": "\\Sent", "DRAFTS": "\\Drafts",
             "TRASH": "\\Trash", "JUNK": "\\Junk", "SPAM": "\\Junk",
@@ -1194,6 +1194,95 @@ class Handler(socketserver.BaseRequestHandler):
         s.select_count = s.srv.store.message_count(s.mbox)
         s.write("%s OK UID EXPUNGE completed (%d removed)\r\n" % (tag, removed))
 
+    def _append_as_move(self, s, tag, raw, mname):
+        """Move the message contained in an APPEND to the target folder.
+
+        Acts only when exactly ONE mirrored message verifies against Zoho by
+        Message-ID: moving the wrong message is worse than refusing, and a
+        refused APPEND at least leaves the mail where it was.
+        """
+        try:
+            msg = message_from_bytes(raw, policy=policy.compat32)
+            when = parsedate_to_datetime(msg.get("Date"))
+        except Exception as e:
+            # a refusal with no reason is indistinguishable from a broken
+            # server, which is how the \DELETED bug hid for a whole evening
+            s.srv.log("APPEND to %s: cannot parse the appended message (%s: %s)"
+                      % (mname, type(e).__name__, str(e)[:80]))
+            return False
+        sender = parseaddr(str(msg.get("From") or ""))[1].lower()
+        mid = (msg.get("Message-ID") or msg.get("Message-Id") or "").strip()
+        if not sender or when is None:
+            s.srv.log("APPEND to %s: no usable From/Date (sender=%r date=%r)"
+                      % (mname, sender, msg.get("Date")))
+            return False
+        cands = s.srv.store.find_candidates(sender, when.timestamp())
+        if not cands:
+            s.srv.log("APPEND to %s: no mirrored message from %s near %s — refusing"
+                      % (mname, sender, when.date()))
+            return False
+        # keyed by zmid: the mirror can hold one message in two folders (a stale
+        # source row after a move), which would otherwise read as two candidates
+        # and refuse a move that is not ambiguous at all
+        verified = {}
+        for zmid, folder, _date in cands[:5]:
+            try:
+                up = message_from_bytes(s.srv.client.original_message(zmid),
+                                        policy=policy.compat32)
+            except (ZohoError, OSError):
+                continue
+            up_mid = (up.get("Message-ID") or up.get("Message-Id") or "").strip()
+            if mid and up_mid != mid:
+                continue
+            if not mid and (up.get("Subject") or "") != (msg.get("Subject") or ""):
+                continue
+            verified.setdefault(zmid, folder)
+        if len(verified) != 1:
+            # name what was seen: a refusal you cannot diagnose is a refusal
+            # you cannot fix
+            seen = []
+            for zmid, folder, _d in cands[:5]:
+                try:
+                    u = message_from_bytes(s.srv.client.original_message(zmid),
+                                           policy=policy.compat32)
+                    seen.append("%s/%s@%s" % (
+                        folder, (u.get("Message-ID") or "?").strip()[:36],
+                        (u.get("Date") or "?")[:16]))
+                except (ZohoError, OSError):
+                    seen.append("%s/<fetch failed>" % folder)
+            s.srv.log("APPEND to %s: %d unique message(s) verified for %s "
+                      "(appended Message-ID %s, date %s); candidates: %s"
+                      % (mname, len(verified), sender, mid[:44] or "<none>",
+                         str(when.date()), "; ".join(seen) or "none"))
+            return False
+        zmid, src_folder = next(iter(verified.items()))
+        dst_fid = s.srv.store.folder_zoho_id(mname)
+        src_fid = s.srv.store.folder_zoho_id(src_folder)
+        if not dst_fid:
+            return False
+        if src_fid and src_fid == dst_fid:
+            s.write("%s OK APPEND completed (already in %s)\r\n" % (tag, q(mname)))
+            return True
+        try:
+            # no source folder is passed: Zoho holds the message in one place and
+            # the mirror may list it in two, so pinning a source would refuse
+            # moves that are not ambiguous
+            s.srv.client.move([zmid], dst_fid)
+        except (ZohoError, OSError) as e:
+            s.srv.log("APPEND to %s: move of %s failed: %s" % (mname, zmid, e))
+            return False
+        # the source no longer holds it; let the destination catch up in the
+        # background rather than making the client wait for it
+        # purge() takes 1-tuples, matching every other call site; passing bare
+        # strings made the unpack raise AFTER a successful move, so the client
+        # saw BAD even though the message had moved
+        s.srv.store.purge(src_folder, [(zmid,)])
+        s.srv.refresh_async(mname, full=True)
+        s.srv.log("APPEND to %s: moved %s from %s (verified by Message-ID)"
+                  % (mname, zmid, src_folder))
+        s.write("%s OK APPEND completed (moved the existing message)\r\n" % tag)
+        return True
+
     def cmd_append(self, s, tag, rest):
         stripped = rest.strip()
         m = re.match(r"^\"((?:[^\"\\]|\\.)*)\"|^([^\s]+)", stripped)
@@ -1233,6 +1322,15 @@ class Handler(socketserver.BaseRequestHandler):
             if ent[0] == mname and ent[2] == "\\Drafts":
                 break
         else:
+            # Not Drafts. Zoho cannot store an arbitrary message, but it CAN
+            # move one — and Outlook for Mac implements "move to folder" as
+            # APPEND-to-destination followed by deleting the source. Refusing
+            # made every drag-and-drop move fail and Zoho filed the source in
+            # Trash, which is how mail appeared to vanish on the phone while
+            # still showing in Outlook. Identify the message being appended and
+            # move it instead, preserving it exactly.
+            if self._append_as_move(s, tag, raw, mname):
+                return
             s.write("%s NO Zoho API can only create drafts; APPEND to %s unsupported\r\n"
                     % (tag, q(mname)))
             return
