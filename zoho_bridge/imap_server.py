@@ -1314,11 +1314,16 @@ class Handler(socketserver.BaseRequestHandler):
                 return False
 
         if zmid is None:
+            # the full subject: these messages differ only in punctuation and
+            # ellipsis, and a 48-character cut hid exactly that
+            near = [n for _z, _f, _d, n in
+                    s.srv.store.find_by_sender(sender, epoch)[:6]]
             s.srv.log("APPEND to %s: no match (mid=%s subj=%r date=%s%s; "
-                      "id-checked: %s)"
-                      % (mname, mid[:40] or "<none>", subj[:48], when.date(),
+                      "id-checked: %s; mirror subjects near it: %s)"
+                      % (mname, mid[:40] or "<none>", subj, when.date(),
                          " AMBIGUOUS Message-ID" if ambiguous else "",
-                         "; ".join(checked) or "none"))
+                         "; ".join(checked) or "none",
+                         " | ".join(_norm_subject(n)[:70] for n in near) or "none"))
             return False
 
         dst_fid = s.srv.store.folder_zoho_id(mname)
