@@ -404,6 +404,50 @@ class Store:
                 "SELECT zmid FROM messages WHERE folder=? AND flags LIKE '%\\Deleted%'",
                 (folder,)).fetchall()
 
+    def find_by_sender(self, sender, epoch, window_days=400, limit=12):
+        """Rows from this sender near this date, closest first, with subject.
+
+        The subject comes back so the caller can compare it after normalising:
+        Zoho stores it HTML-escaped ("Don&#39;t") while a client appends the
+        decoded character ("Don't"), so no SQL equality on subject can ever
+        match.
+        """
+        lo = int(epoch) - window_days * 86400
+        hi = int(epoch) + window_days * 86400
+        with self.lock:
+            return self.db.execute(
+                "SELECT zmid, folder, date, subject FROM messages "
+                "WHERE lower([from]) LIKE '%'||?||'%' AND date BETWEEN ? AND ? "
+                "ORDER BY ABS(date - ?) LIMIT ?",
+                (sender, lo, hi, int(epoch), int(limit))).fetchall()
+
+    def find_by_subject_sender(self, subject, sender, epoch, window_days=30,
+                               limit=5):
+        """Rows with this decoded subject, this sender, near this date.
+
+        Outlook appends an RFC 2047-ENCODED subject ("=?UTF-8?B?...?=") while
+        the mirror stores Zoho's decoded text, so subject alone never matched;
+        the caller decodes first. Date-bounded and sender-checked so a unique
+        hit is very likely the same message even when the Message-IDs disagree.
+        """
+        lo = int(epoch) - window_days * 86400
+        hi = int(epoch) + window_days * 86400
+        with self.lock:
+            return self.db.execute(
+                "SELECT zmid, folder, date FROM messages WHERE subject=? "
+                "AND lower([from]) LIKE '%'||?||'%' AND date BETWEEN ? AND ? "
+                "ORDER BY ABS(date - ?) LIMIT ?",
+                (subject, sender, lo, hi, int(epoch), int(limit))).fetchall()
+
+    def find_by_subject(self, subject, limit=8):
+        """Mirror rows with this exact subject, any folder. Diagnostic and a
+        fallback matcher: the appended message's subject is the one field both
+        sides agree on, unlike the sender's display name or the date."""
+        with self.lock:
+            return self.db.execute(
+                "SELECT zmid, folder, date FROM messages WHERE subject=? LIMIT ?",
+                (subject, int(limit))).fetchall()
+
     def find_candidates(self, sender, epoch, window_days=400, limit=6):
         """Mirror rows from this sender near this date, closest first.
 

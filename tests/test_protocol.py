@@ -860,6 +860,33 @@ def main():
           not refused, refused)
     M3.logout()
 
+    # ---------------- APPEND-as-move matching ---------------------------
+    # Outlook implements "move to folder" as APPEND-then-delete, and Zoho can
+    # only create drafts, so the bridge must identify the existing message and
+    # MOVE it. Matching rests on the subject, and the two sides disagree about
+    # it in three separate ways: Outlook sends RFC 2047 encoding, Zoho stores
+    # HTML-escaped text, and emoji arrive with or without U+FE0F.
+    from zoho_bridge.imap_server import _norm_subject
+    pairs = [
+        ("RFC 2047 base64 vs decoded",
+         "=?UTF-8?B?TmFnaWIsIHlvdXIgRGVjZW1iZXIgbmV3c2xldHRlcg==?=",
+         "Nagib, your December newsletter"),
+        ("RFC 2047 quoted-printable vs decoded",
+         "=?utf-8?q?Re=3A_=C3=89cole_fran=C3=A7aise?=", "Re: \u00c9cole fran\u00e7aise"),
+        ("Zoho's HTML escaping vs the literal character",
+         "\u26a0\ufe0f Don&#39;t let your points expire", "\u26a0 Don't let your points expire"),
+        ("named entities", "Amp: &amp; amp", "Amp: & amp"),
+        ("folded whitespace", "Two\n  lines   here", "Two lines here"),
+    ]
+    for name, stored, appended in pairs:
+        check("subject normalisation: " + name,
+              _norm_subject(stored) == _norm_subject(appended),
+              "%r vs %r" % (_norm_subject(stored), _norm_subject(appended)))
+    check("normalisation is idempotent",
+          _norm_subject(_norm_subject("A  B&#39;C")) == _norm_subject("A  B&#39;C"))
+    check("empty and missing subjects normalise to empty",
+          _norm_subject("") == "" and _norm_subject(None) == "")
+
     for srv in (imap, smtp, imaps, smtps):
         srv.shutdown()
     print()
