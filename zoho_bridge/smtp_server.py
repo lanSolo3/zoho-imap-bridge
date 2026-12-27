@@ -10,6 +10,8 @@ import email.utils
 import re
 import socketserver
 import ssl
+import socket
+import traceback
 from email import message_from_bytes
 from email.utils import parseaddr
 
@@ -99,6 +101,16 @@ def _attachments(msg):
 class SmtpHandler(socketserver.StreamRequestHandler):
     def setup(self):
         super().setup()
+        # every line of this handler is tagged with the peer so concurrent
+        # clients can be told apart in a shared log
+        # a counter rather than "ip:port": the port made log readers redact the
+        # whole tag as if it were a secret, which hid the very lines being read
+        try:
+            n = getattr(self.server, "_sid", 0) + 1
+            self.server._sid = n
+            self.sid = "#%d %s" % (n, self.client_address[0])
+        except Exception:
+            self.sid = "?"
         self.tls = False
         self.recipients = []
         self.mail_from = None
@@ -107,6 +119,20 @@ class SmtpHandler(socketserver.StreamRequestHandler):
         if getattr(self.server, "implicit_tls", False):
             # implicit TLS (SMTPS): the TLS handshake is the first thing on
             # the wire, so clients can just tick "Use SSL to connect".
+            #
+            # Look at the first bytes BEFORE wrapping. A TLS ClientHello begins
+            # with the 0x16 handshake record; anything else is plaintext, and
+            # "UNKNOWN_PROTOCOL" on this port almost always means the client is
+            # configured for STARTTLS or plain SMTP. The peek has to happen
+            # here: after a failed wrap_socket the SSLSocket has already
+            # consumed the buffer, so there is nothing left to look at.
+            head = b""
+            try:
+                self.request.settimeout(3.0)
+                head = self.request.recv(8, socket.MSG_PEEK)
+            except Exception:
+                pass
+            self._head = head
             try:
                 ctx = make_ssl_context(self.server.cfg)
                 self.request = ctx.wrap_socket(self.request, server_side=True)
@@ -114,10 +140,25 @@ class SmtpHandler(socketserver.StreamRequestHandler):
                 self.wfile = self.request.makefile("wb")
                 self.tls = True
             except (ssl.SSLError, OSError) as e:
-                self.server.log("SMTPS handshake failed: %s" % e)
+                peek = getattr(self, "_head", b"")
+                first = peek.split(b" ")[0].decode("ascii", "replace").upper()
+                hint = ""
+                if first in ("EHLO", "HELO"):
+                    starttls = self.server.cfg.get("local", "smtp_port") or 1587
+                    hint = (' — the client sent plaintext %s. This port requires '
+                            'implicit TLS: either tick "Use SSL to connect" on %s, '
+                            'or point the client at the STARTTLS port %s.'
+                            % (first,
+                               getattr(self.server, "server_address", ("", 0))[1],
+                               starttls))
+                self.server.log("SMTPS handshake failed: %s%s" % (e, hint))
                 self.aborted = True
 
+    def _log(self, msg):
+        self.server.log("smtp[%s] %s" % (self.sid, msg))
+
     def say(self, line):
+        self._log("-> %s" % str(line)[:120])
         self.wfile.write((line + "\r\n").encode())
         self.wfile.flush()
 
@@ -143,6 +184,9 @@ class SmtpHandler(socketserver.StreamRequestHandler):
                 continue  # ignore blank lines between commands (as real servers do)
             verb = line.split(None, 1)[0].upper()
             arg = line.split(None, 1)[1] if " " in line else ""
+            # AUTH carries credentials; the mechanism alone is worth logging
+            self._log("<- %s%s" % (verb, "" if verb == "AUTH"
+                                   else (" " + arg[:120]) if arg else ""))
             # RFC 5321: a transaction needs a mailbox owner. Without this the
             # listener was an open relay whenever smtp_host was not loopback.
             if verb in ("MAIL", "RCPT", "DATA", "SEND", "SOML", "SAML"):
@@ -170,6 +214,7 @@ class SmtpHandler(socketserver.StreamRequestHandler):
                     self.rfile = self.request.makefile("rb")
                     self.wfile = self.request.makefile("wb")
                     self.tls = True
+                    self._log("STARTTLS complete")
                 elif verb == "AUTH":
                     self.do_auth(arg)
                 elif verb == "MAIL":
@@ -200,7 +245,8 @@ class SmtpHandler(socketserver.StreamRequestHandler):
             except ssl.SSLError:
                 return
             except Exception as e:
-                srv.log("smtp error: %r" % e)
+                srv.log("smtp error while handling %s: %s: %s\n%s"
+                        % (verb, type(e).__name__, e, traceback.format_exc(limit=8)))
                 try:
                     self.say("451 temporary failure")
                 except OSError:
@@ -272,7 +318,10 @@ class SmtpHandler(socketserver.StreamRequestHandler):
         try:
             msg = message_from_bytes(raw, policy=email.policy.default)
         except Exception as e:
-            self.say("554 malformed message: %s" % e)
+            srv.log("malformed message from %s (%d bytes): %s: %s\n%s"
+                    % (self.sid, len(raw), type(e).__name__, e,
+                       traceback.format_exc(limit=6)))
+            self.say("554 malformed message: %s" % str(e)[:100])
             return
         subject = str(msg.get("Subject") or "")
         content, fmt = _best_body(msg)
@@ -284,6 +333,8 @@ class SmtpHandler(socketserver.StreamRequestHandler):
         cc_addrs = {parseaddr(str(a))[1].lower() for a in _all_addrs(msg.get("Cc"))}
         to_addrs = [a for a in self.recipients
                     if a.lower() not in bcc_addrs and a.lower() not in cc_addrs]
+        self._log("DATA %d bytes | from=%s | rcpt-to=%s | subject=%r"
+                  % (len(raw), frm, to_addrs or self.recipients, subject[:70]))
         try:
             refs = []
             items = _attachments(msg)
@@ -295,11 +346,16 @@ class SmtpHandler(socketserver.StreamRequestHandler):
                             subject, content, mail_format=fmt, cc=cc,
                             bcc=", ".join(sorted(bcc_addrs)) or None,
                             attachments=refs or None)
+            self._log("Zoho accepted it (%d attachment ref(s))" % len(refs))
             self.say("250 OK queued via Zoho API")
         except Exception as e:
-            # fail loudly rather than send a mail that is missing its attachments
-            srv.log("send failed: %s" % e)
-            self.say("451 send failed: see bridge log")
+            # fail loudly rather than send a mail that is missing its
+            # attachments — and say enough for the client to show the reason
+            # instead of a bare "see bridge log"
+            srv.log("send failed for %s -> %s: %s: %s\n%s"
+                    % (frm, to_addrs or self.recipients, type(e).__name__, e,
+                       traceback.format_exc(limit=8)))
+            self.say("451 send failed: %s" % str(e).replace("\r\n", " ")[:100])
 
 
 class SmtpServer(socketserver.ThreadingTCPServer):
