@@ -1324,6 +1324,11 @@ class Handler(socketserver.BaseRequestHandler):
                          " AMBIGUOUS Message-ID" if ambiguous else "",
                          "; ".join(checked) or "none",
                          " | ".join(_norm_subject(n)[:70] for n in near) or "none"))
+            # The mirror is a cache and can lag Zoho by the whole
+            # full_pass_seconds window. Catch it up now so the client's next
+            # retry finds the message instead of being refused again — the
+            # refusal-then-delete cycle is what lands moved mail in Trash.
+            s.srv.resync_all()
             return False
 
         dst_fid = s.srv.store.folder_zoho_id(mname)
@@ -1814,7 +1819,9 @@ class Server(socketserver.ThreadingTCPServer):
         self._recon_lock = threading.Lock()
         self._folder_locks = {}       # per-folder reconcile lock (see reconcile)
         self._async_at = {}           # folder -> when a background refresh last ran
-        self._pending = set()         # folders queued for background refresh
+        # folder -> True when a COMPLETE pass was requested. A set could not
+        # carry that, and the worker used to drop it on the floor.
+        self._pending = {}
         self._queue_guard = threading.Lock()
         self._worker = None           # at most ONE background mirror at a time
         self._folder_lock_guard = threading.Lock()
@@ -1838,12 +1845,42 @@ class Server(socketserver.ThreadingTCPServer):
             return False
         self._async_at[mbox] = now
         with self._queue_guard:
-            self._pending.add(mbox)
+            # keep a pending complete pass pending: a cheap poll queued after a
+            # full one must not downgrade it
+            self._pending[mbox] = self._pending.get(mbox, False) or bool(full)
             if self._worker is not None and self._worker.is_alive():
                 return True            # the running worker will pick it up
             t = threading.Thread(target=self._refresh_worker, daemon=True)
             self._worker = t
             t.start()
+        return True
+
+    def resync_all(self, min_interval=120):
+        """Queue a COMPLETE mirror refresh of every folder, at most once per
+        min_interval seconds.
+
+        Called when an APPEND is refused because the message is not in the
+        mirror. The mirror is a cache and can lag behind Zoho by the whole
+        full_pass_seconds window, so a move attempted inside that window is
+        refused even though it would have succeeded seconds later — the client
+        retries, is refused again, and the mail ends up in Trash. Catching the
+        mirror up here means the next retry finds the message.
+
+        Clears _full_at so the per-folder throttle does not downgrade these to
+        cheap polls; a cheap page would miss exactly the older messages that a
+        completed move left behind.
+        """
+        now = time.time()
+        if now - getattr(self, "_resync_at", 0.0) < min_interval:
+            return False
+        self._resync_at = now
+        n = 0
+        for entry in self.store.folders():
+            mbox = entry[0]
+            self._full_at[mbox] = 0.0
+            if self.refresh_async(mbox, full=True, min_interval=0):
+                n += 1
+        self.log("refused APPEND: queued a complete mirror resync of %d folder(s)" % n)
         return True
 
     def _refresh_worker(self):
@@ -1853,12 +1890,12 @@ class Server(socketserver.ThreadingTCPServer):
                 if not self._pending:
                     self._worker = None
                     return
-                mbox = self._pending.pop()
+                mbox, full = self._pending.popitem()
             fid = self.store.folder_zoho_id(mbox)
             if not fid:
                 continue
             try:
-                self.reconcile(mbox, fid)
+                self.reconcile(mbox, fid, full=full)
             except Exception as e:      # a background failure must not kill the worker
                 self.log("background refresh %s failed: %s" % (mbox, e))
 
