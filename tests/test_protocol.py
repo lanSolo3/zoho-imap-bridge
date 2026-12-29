@@ -77,6 +77,9 @@ class FakeZoho:
             {"folderId": "3", "folderName": "Drafts"},
             {"folderId": "4", "folderName": "Trash"},
             {"folderId": "5", "folderName": "Junk"},
+            # a provider's record of a folder deleted into the Trash: it must
+            # never reach a client (such remnants bred "Friends 1" lookalikes)
+            {"folderId": "6", "folderName": "Trash/Friends"},
         ]
         self.msgs = {"1": [], "2": [], "3": [], "4": [], "5": []}
         # 1: simple, 2: multipart alt, 3: with attachment
@@ -306,6 +309,8 @@ def main():
     typ, lst = M.list()
     names = [l for l in lst]
     check("LIST has INBOX", any(b"INBOX" in l for l in names), names)
+    check("LIST hides a folder parented inside Trash",
+          not any(b"Trash/Friends" in l for l in names), names)
     check("LIST has \\Sent attr", any(b"\\Sent" in l for l in names), names)
 
     typ, data = M.select("INBOX")
@@ -886,6 +891,23 @@ def main():
           _norm_subject(_norm_subject("A  B&#39;C")) == _norm_subject("A  B&#39;C"))
     check("empty and missing subjects normalise to empty",
           _norm_subject("") == "" and _norm_subject(None) == "")
+
+    from zoho_bridge.imap_server import _under_trash
+    # Trash-hiding is decided by ROLE (the Trash special-use flag), not by a
+    # hardcoded name, so it generalises to any mailbox. Pin the cases down.
+    trash_cases = [
+        ("remnant directly inside Trash", "Trash/Friends", True),
+        ("remnant nested below the first level", "Trash/Old/Friends", True),
+        ("the Trash mailbox itself is kept", "Trash", False),
+        ("an ordinary top-level folder", "Friends", False),
+        ("a child of a non-Trash special folder", "Sent/Reports", False),
+        ("a folder merely named Trash under Archive", "Archive/Trash/Notes", False),
+        ("a child of an ordinary folder", "Projects/2026", False),
+        ("a name that merely starts with Trash", "Trashcan/Notes", False),
+    ]
+    for cname, path, want in trash_cases:
+        check("Trash-hiding: " + cname, _under_trash(path) == want,
+              "%r -> %r" % (path, _under_trash(path)))
 
     for srv in (imap, smtp, imaps, smtps):
         srv.shutdown()

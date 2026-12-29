@@ -31,6 +31,27 @@ SPECIALS = {"INBOX": "", "SENT": "\\Sent", "DRAFTS": "\\Drafts",
 _ATTR_BY_UP = {v: k for k, v in SPECIALS.items() if v}
 
 
+def _under_trash(imap_name):
+    """True when a mailbox path sits inside the special-use Trash.
+
+    Some providers keep a record of folders deleted into the Trash by
+    parenting them *under* it - Zoho names such remnants "Trash/<x>". IMAP
+    has no folders-within-the-Trash, and listing the remnants makes clients
+    treat them as real mailboxes and breed lookalikes ("Friends 1"). The test
+    is by ROLE - the Trash special-use flag looked up in SPECIALS - so it
+    holds for any mailbox, not a hardcoded name or id. Every ancestor of the
+    path is checked, so a remnant nested below the first level is caught too;
+    only the bare top-level name maps to the Trash flag, so a folder merely
+    *named* "Trash" under, say, Archive is left alone.
+    """
+    anc = imap_name
+    while "/" in anc:
+        anc = anc.rsplit("/", 1)[0]
+        if SPECIALS.get(anc.upper(), None) == "\\Trash":
+            return True
+    return False
+
+
 def _clean(s):
     """IMAP quoted strings must not contain raw control characters: a folded
     header value put a bare LF inside an ENVELOPE line and split the response,
@@ -328,6 +349,18 @@ class Session:
             special = SPECIALS.get(up, "")
             if up == "INBOX":
                 special = ""
+            # Providers keep folders that were deleted into the Trash as
+            # folders *parented inside it* — Zoho names them "Trash/<x>" and
+            # parents them under the Trash. IMAP has no folders-within-the-
+            # Trash; listing the remnants makes clients treat them as real
+            # mailboxes and breed lookalikes ("Friends 1"). Hide anything
+            # whose parent carries the \Trash special-use flag — decided by
+            # role via SPECIALS, so it holds for any mailbox, not a hardcoded
+            # name or id. Every ancestor is checked, so a remnant nested below
+            # the first level is caught too; only the bare top-level name maps
+            # to \Trash, so "Archive/Trash/Notes" is unaffected.
+            if _under_trash(imap):
+                continue
             self.srv.store.upsert_folder(imap, fid, special, parent)
             names.add(imap)
         for name, _z, _s, _p in self.srv.store.folders():
