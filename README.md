@@ -1,5 +1,10 @@
 # zoho-imap-bridge
 
+> [!WARNING]
+> **EXPERIMENTAL SOFTWARE: This project may delete or destroy email.** Use it
+> only with test accounts or mailboxes you can safely recover. Back up important
+> mail before using the bridge.
+
 Talks to **Zoho Mail's documented REST API** (the protocol Zoho webmail itself
 uses) and exposes an ordinary **IMAP + SMTP server on localhost**, so Outlook —
 or any IMAP client — can use a Zoho mailbox **without enabling IMAP/POP in
