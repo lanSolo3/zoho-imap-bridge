@@ -52,6 +52,40 @@ def _under_trash(imap_name):
     return False
 
 
+# Date-proximity guards for turning a subject+sender match into a move when
+# several messages share both. The client appends the original Date, so the
+# same message is near-zero off; _MOVE_MAX_DATE_GAP rejects a nearest candidate
+# that is implausibly far (a coincidental subject+sender clash), and
+# _MOVE_MIN_MARGIN requires the nearest to be clearly nearer than the runner-up
+# so a genuine duplicate still refuses instead of moving one at random.
+_MOVE_MAX_DATE_GAP = 48 * 3600
+_MOVE_MIN_MARGIN = 6 * 3600
+
+
+def _pick_by_date(cands, epoch, max_gap=_MOVE_MAX_DATE_GAP,
+                  min_margin=_MOVE_MIN_MARGIN):
+    """Choose which candidate to move by date proximity, or None to refuse.
+
+    cands is a sequence of (zmid, folder, date) with date as a unix epoch;
+    epoch is the appended message's Date as a unix epoch. Returns the winning
+    candidate tuple when the nearest is plausibly the same message and
+    unambiguously the closest, else None. Pure and side-effect free so the
+    decision can be unit-tested apart from the server.
+    """
+    if not cands:
+        return None
+    ranked = sorted(cands, key=lambda c: abs(c[2] - epoch))
+    best = ranked[0]
+    best_gap = abs(best[2] - epoch)
+    if best_gap > max_gap:
+        return None                    # nearest is implausibly the same mail
+    if len(ranked) > 1:
+        runner_gap = abs(ranked[1][2] - epoch)
+        if runner_gap - best_gap < min_margin:
+            return None                # a tie / near-tie: too close to call
+    return best
+
+
 def _clean(s):
     """IMAP quoted strings must not contain raw control characters: a folded
     header value put a bare LF inside an ENVELOPE line and split the response,
@@ -1326,25 +1360,34 @@ class Handler(socketserver.BaseRequestHandler):
         if zmid is None and not ambiguous:
             want = _norm_subject(subj)
             uniq = {}
-            for z, folder, _d, stored in s.srv.store.find_by_sender(sender, epoch):
+            for z, folder, d, stored in s.srv.store.find_by_sender(sender, epoch):
                 if _norm_subject(stored) == want:
-                    uniq.setdefault(z, folder)
+                    uniq.setdefault(z, (folder, d))
             if len(uniq) == 1:
-                zmid, src_folder = next(iter(uniq.items()))
+                zmid, (src_folder, _d) = next(iter(uniq.items()))
                 how = "subject+sender+date"
             elif uniq:
                 dst = s.srv.store.folder_zoho_id(mname)
                 if all(s.srv.store.folder_zoho_id(f) == dst
-                       for f in uniq.values()):
+                       for f, _d in uniq.values()):
                     # every match is already in the target folder: nothing to
                     # move, and saying so is better than refusing a no-op
                     s.write("%s OK APPEND completed (already in %s)\r\n"
                             % (tag, q(mname)))
                     return True
-                s.srv.log("APPEND to %s: %d messages match subject %r from %s — "
-                          "refusing to guess" % (mname, len(uniq), subj[:48],
-                                                 sender))
-                return False
+                pick = _pick_by_date(
+                    [(z, f, d) for z, (f, d) in uniq.items()], epoch)
+                if pick is None:
+                    s.srv.log("APPEND to %s: %d messages match subject %r from "
+                              "%s and none is clearly the nearest — refusing "
+                              "to guess" % (mname, len(uniq), subj[:48], sender))
+                    return False
+                zmid, src_folder = pick[0], pick[1]
+                how = "subject+sender+closest-date"
+                s.srv.log("APPEND to %s: %d messages share subject %r from %s; "
+                          "moving the date-nearest %s (%.0fh from the append)"
+                          % (mname, len(uniq), subj[:48], sender, pick[0],
+                             abs(pick[2] - epoch) / 3600.0))
 
         if zmid is None:
             # the full subject: these messages differ only in punctuation and

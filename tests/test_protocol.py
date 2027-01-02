@@ -909,6 +909,37 @@ def main():
         check("Trash-hiding: " + cname, _under_trash(path) == want,
               "%r -> %r" % (path, _under_trash(path)))
 
+    from zoho_bridge.imap_server import _pick_by_date
+    # When several messages share a subject+sender the date-nearest is moved —
+    # but only when it is plausibly the same message and clearly the closest.
+    H = 3600
+    base = 1700000000
+    pick_cases = [
+        ("no candidates -> refuse", [], base, None),
+        ("single near candidate -> move it",
+         [("a", "Trash", base)], base, ("a", "Trash", base)),
+        ("single at max_gap boundary (47h) -> move it",
+         [("a", "Trash", base + 47 * H)], base, ("a", "Trash", base + 47 * H)),
+        ("single past max_gap (49h) -> refuse",
+         [("a", "Trash", base + 49 * H)], base, None),
+        ("two, nearest clear by a day -> nearest",
+         [("a", "Trash", base), ("b", "Trash", base + 23 * H)], base,
+         ("a", "Trash", base)),
+        ("two, order-independent (b is nearest)",
+         [("a", "Trash", base + 23 * H), ("b", "Trash", base)], base,
+         ("b", "Trash", base)),
+        ("two, exact tie -> refuse",
+         [("a", "Trash", base), ("b", "Inbox", base)], base, None),
+        ("two, near-tie inside margin -> refuse",
+         [("a", "Trash", base), ("b", "Inbox", base + 2 * H)], base, None),
+        ("three, nearest clear -> nearest",
+         [("a", "Trash", base + 40 * H), ("b", "Trash", base),
+          ("c", "Trash", base + 30 * H)], base, ("b", "Trash", base)),
+    ]
+    for cname, cands, ep, want in pick_cases:
+        check("date-nearest pick: " + cname, _pick_by_date(cands, ep) == want,
+              "got %r want %r" % (_pick_by_date(cands, ep), want))
+
     for srv in (imap, smtp, imaps, smtps):
         srv.shutdown()
     print()
